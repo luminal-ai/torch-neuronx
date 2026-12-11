@@ -591,6 +591,94 @@ class NeffDirectKernelExecution
   bool ValidateImpl() const override;
 };
 
+// Binding metadata for one input or output slot of a PreparedCompiledGraph.
+struct PreparedSlotBinding {
+  c10::Storage storage;
+  void* data_ptr{nullptr};
+  size_t offset_bytes{0};
+  size_t size_bytes{0};
+};
+
+// Delta update for one changed slot passed to PreparedNeffKernelExecution.
+struct PreparedSlotUpdate {
+  size_t index{0};
+  PreparedSlotBinding binding;
+};
+
+// Worker-thread cached NRT binding for one slot in PreparedGraphState.
+struct PreparedSlotCache {
+  nrt_tensor_t* base_nrt_tensor{nullptr};
+  size_t offset_bytes{0};
+  size_t size_bytes{0};
+  std::shared_ptr<nrt_tensor_t> slice;
+  nrt_tensor_t* bound_nrt_tensor{nullptr};
+  c10::Storage storage;
+};
+
+// Persistent NRT tensor sets, cached model handle, and per-slot slice cache shared
+// across executions of a PreparedCompiledGraph. Worker-only fields are mutated solely
+// on the single RuntimeWorker thread during Schedule().
+struct PreparedGraphState {
+  std::string graph_name;
+  std::string cache_key;
+  std::string additional_args;
+  std::string optimization_level;
+  int device_id{-1};
+  bool has_collectives{false};
+  std::vector<std::string> input_names;
+  std::vector<std::string> output_names;
+
+  // Initial slot bindings populated on construction and consumed on the first Schedule().
+  std::vector<PreparedSlotBinding> initial_inputs;
+  std::vector<PreparedSlotBinding> initial_outputs;
+
+  // Published with release once model + input_set + output_set are initialized.
+  std::atomic<bool> neff_ready{false};
+
+  // Worker-thread-only state.
+  std::shared_ptr<nrt::ModelHandle> model;
+  nrt::TensorSetPtr input_set;
+  nrt::TensorSetPtr output_set;
+  std::vector<PreparedSlotCache> input_slots;
+  std::vector<PreparedSlotCache> output_slots;
+  bool initialized{false};
+
+  ~PreparedGraphState();
+};
+
+// Delta-updating NEFF execution kernel backed by PreparedGraphState's persistent
+// nrt_tensor_set_t handles. On steady calls only changed slots are resolved/updated
+// in O(changed) time instead of rebuilding the full tensor set every step.
+class PreparedNeffKernelExecution : public NeuronKernelExecution,
+                                    public CompilableKernelExecution {
+ public:
+  PreparedNeffKernelExecution(std::shared_ptr<PreparedGraphState> state,
+                              std::vector<PreparedSlotUpdate>&& input_updates,
+                              std::vector<PreparedSlotUpdate>&& output_updates);
+  ~PreparedNeffKernelExecution() noexcept override;
+
+  std::vector<uint8_t> CompileToNeff() const override;
+
+  bool Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
+                c10::StreamId stream_id) const override;
+
+  bool RequiresCompilation() const override { return requires_compilation_; }
+  KernelTypeEnum GetKernelType() const override { return KernelTypeEnum::kHLO; }
+
+ protected:
+  bool ValidateImpl() const override;
+
+ private:
+  std::shared_ptr<PreparedGraphState> state_;
+  mutable std::vector<PreparedSlotUpdate> input_updates_;
+  mutable std::vector<PreparedSlotUpdate> output_updates_;
+  // Replaced slices and storages remain alive until this execution completes and is destroyed
+  // (strictly after all prior compute ops on hardware queue 0 have retired).
+  mutable std::vector<std::shared_ptr<nrt_tensor_t>> retired_slices_;
+  mutable std::vector<c10::Storage> retired_storages_;
+  bool requires_compilation_{true};
+};
+
 // Direct collective operations
 class CollectiveDirectKernelExecution
     : public NeuronKernelExecutionTyped<KernelTypeEnum::kCollective, c10::DeviceType::PrivateUse1,

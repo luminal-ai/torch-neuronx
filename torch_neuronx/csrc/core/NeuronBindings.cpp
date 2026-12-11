@@ -106,6 +106,441 @@ extern "C" {
 
 namespace torch_neuronx {
 
+// Extract raw PyObject** pointer and length from a Python tuple, list, or generic sequence.
+static void ExtractSequenceItems(py::handle seq, PyObject*** items, Py_ssize_t* size,
+                                 py::object& owner) {
+  PyObject* ptr = seq.ptr();
+  if (PyTuple_CheckExact(ptr)) {
+    *items = ((PyTupleObject*)ptr)->ob_item;
+    *size = PyTuple_GET_SIZE(ptr);
+    return;
+  }
+  if (PyList_CheckExact(ptr)) {
+    *items = ((PyListObject*)ptr)->ob_item;
+    *size = PyList_GET_SIZE(ptr);
+    return;
+  }
+  PyObject* fast = PySequence_Fast(ptr, "Expected a Python sequence");
+  if (!fast) {
+    throw py::error_already_set();
+  }
+  owner = py::reinterpret_steal<py::object>(fast);
+  *items = PySequence_Fast_ITEMS(fast);
+  *size = PySequence_Fast_GET_SIZE(fast);
+}
+
+static at::neuron::PreparedSlotBinding ExtractPreparedSlotBinding(PyObject* obj,
+                                                                  int expected_device_id) {
+  TORCH_CHECK(THPVariable_Check(obj), "PreparedCompiledGraph expected a torch.Tensor");
+  const at::Tensor& t = THPVariable_Unpack(obj);
+  TORCH_CHECK(t.is_contiguous(), "Cannot process non-contiguous tensors");
+  TORCH_CHECK(t.device().type() == c10::DeviceType::PrivateUse1,
+              "PreparedCompiledGraph expects Neuron tensors, got ", t.device());
+  if (expected_device_id >= 0) {
+    TORCH_CHECK(t.device().index() == expected_device_id,
+                "PreparedCompiledGraph tensor on device ", t.device(), ", expected neuron:",
+                expected_device_id);
+  }
+  const size_t elem_size = static_cast<size_t>(t.element_size());
+  return at::neuron::PreparedSlotBinding{
+      t.storage(),
+      const_cast<void*>(t.storage().data()),
+      static_cast<size_t>(t.storage_offset()) * elem_size,
+      static_cast<size_t>(t.numel()) * elem_size,
+  };
+}
+
+class PreparedCompiledGraph {
+ public:
+  PreparedCompiledGraph(const std::string& graph_name, const std::string& cache_key,
+                        py::handle inputs_seq, py::handle outputs_seq, bool has_collectives,
+                        const std::vector<std::string>& input_names,
+                        const std::vector<std::string>& output_names)
+      : state_(std::make_shared<at::neuron::PreparedGraphState>()) {
+    PyObject** in_items = nullptr;
+    Py_ssize_t in_n = 0;
+    py::object in_owner;
+    ExtractSequenceItems(inputs_seq, &in_items, &in_n, in_owner);
+
+    PyObject** out_items = nullptr;
+    Py_ssize_t out_n = 0;
+    py::object out_owner;
+    ExtractSequenceItems(outputs_seq, &out_items, &out_n, out_owner);
+
+    TORCH_CHECK(out_n > 0, "PreparedCompiledGraph requires at least one output tensor");
+
+    int device_id = -1;
+    if (in_n > 0) {
+      TORCH_CHECK(THPVariable_Check(in_items[0]),
+                  "PreparedCompiledGraph inputs must be torch.Tensor");
+      const at::Tensor& t0 = THPVariable_Unpack(in_items[0]);
+      TORCH_CHECK(t0.device().type() == c10::DeviceType::PrivateUse1,
+                  "PreparedCompiledGraph expects Neuron tensors, got ", t0.device());
+      device_id = t0.device().index();
+    } else {
+      TORCH_CHECK(THPVariable_Check(out_items[0]),
+                  "PreparedCompiledGraph outputs must be torch.Tensor");
+      const at::Tensor& t0 = THPVariable_Unpack(out_items[0]);
+      TORCH_CHECK(t0.device().type() == c10::DeviceType::PrivateUse1,
+                  "PreparedCompiledGraph expects Neuron tensors, got ", t0.device());
+      device_id = t0.device().index();
+    }
+
+    state_->graph_name = graph_name;
+    state_->cache_key = cache_key;
+    state_->additional_args = at::neuron::CompileOnlyKernelExecution::GetCompileAdditionalArgs();
+    state_->optimization_level =
+        at::neuron::CompileOnlyKernelExecution::GetCompileOptimizationLevel();
+    state_->device_id = device_id;
+    state_->has_collectives = has_collectives;
+
+    if (!input_names.empty()) {
+      TORCH_CHECK(static_cast<Py_ssize_t>(input_names.size()) == in_n, "input_names has ",
+                  input_names.size(), " entries but inputs has ", in_n);
+      state_->input_names = input_names;
+    } else {
+      state_->input_names.reserve(static_cast<size_t>(in_n));
+      for (Py_ssize_t i = 0; i < in_n; ++i) {
+        state_->input_names.push_back("input" + std::to_string(i));
+      }
+    }
+
+    if (!output_names.empty()) {
+      TORCH_CHECK(static_cast<Py_ssize_t>(output_names.size()) == out_n, "output_names has ",
+                  output_names.size(), " entries but outputs has ", out_n);
+      state_->output_names = output_names;
+    } else {
+      state_->output_names.reserve(static_cast<size_t>(out_n));
+      for (Py_ssize_t i = 0; i < out_n; ++i) {
+        state_->output_names.push_back("output" + std::to_string(i));
+      }
+    }
+
+    state_->initial_inputs.reserve(static_cast<size_t>(in_n));
+    for (Py_ssize_t i = 0; i < in_n; ++i) {
+      state_->initial_inputs.push_back(ExtractPreparedSlotBinding(in_items[i], device_id));
+    }
+    state_->initial_outputs.reserve(static_cast<size_t>(out_n));
+    for (Py_ssize_t i = 0; i < out_n; ++i) {
+      state_->initial_outputs.push_back(ExtractPreparedSlotBinding(out_items[i], device_id));
+    }
+  }
+
+  void execute(py::handle changed_in_indices, py::handle changed_in_tensors,
+               py::handle changed_out_indices, py::handle changed_out_tensors) const {
+    PyObject** in_idx_items = nullptr;
+    Py_ssize_t in_idx_n = 0;
+    py::object in_idx_owner;
+    ExtractSequenceItems(changed_in_indices, &in_idx_items, &in_idx_n, in_idx_owner);
+
+    PyObject** in_ten_items = nullptr;
+    Py_ssize_t in_ten_n = 0;
+    py::object in_ten_owner;
+    ExtractSequenceItems(changed_in_tensors, &in_ten_items, &in_ten_n, in_ten_owner);
+    TORCH_CHECK(in_idx_n == in_ten_n, "changed_in_indices (", in_idx_n,
+                ") and changed_in_tensors (", in_ten_n, ") length mismatch");
+
+    PyObject** out_idx_items = nullptr;
+    Py_ssize_t out_idx_n = 0;
+    py::object out_idx_owner;
+    ExtractSequenceItems(changed_out_indices, &out_idx_items, &out_idx_n, out_idx_owner);
+
+    PyObject** out_ten_items = nullptr;
+    Py_ssize_t out_ten_n = 0;
+    py::object out_ten_owner;
+    ExtractSequenceItems(changed_out_tensors, &out_ten_items, &out_ten_n, out_ten_owner);
+    TORCH_CHECK(out_idx_n == out_ten_n, "changed_out_indices (", out_idx_n,
+                ") and changed_out_tensors (", out_ten_n, ") length mismatch");
+
+    const size_t num_in = state_->input_names.size();
+    const size_t num_out = state_->output_names.size();
+
+    std::vector<at::neuron::PreparedSlotUpdate> in_updates;
+    in_updates.reserve(static_cast<size_t>(in_idx_n));
+    for (Py_ssize_t k = 0; k < in_idx_n; ++k) {
+      Py_ssize_t idx = PyLong_AsSsize_t(in_idx_items[k]);
+      if (idx == -1 && PyErr_Occurred()) throw py::error_already_set();
+      TORCH_CHECK(idx >= 0 && static_cast<size_t>(idx) < num_in,
+                  "PreparedCompiledGraph input index ", idx, " out of range [0, ", num_in, ")");
+      in_updates.push_back(at::neuron::PreparedSlotUpdate{
+          static_cast<size_t>(idx),
+          ExtractPreparedSlotBinding(in_ten_items[k], state_->device_id)});
+    }
+
+    std::vector<at::neuron::PreparedSlotUpdate> out_updates;
+    out_updates.reserve(static_cast<size_t>(out_idx_n));
+    for (Py_ssize_t k = 0; k < out_idx_n; ++k) {
+      Py_ssize_t idx = PyLong_AsSsize_t(out_idx_items[k]);
+      if (idx == -1 && PyErr_Occurred()) throw py::error_already_set();
+      TORCH_CHECK(idx >= 0 && static_cast<size_t>(idx) < num_out,
+                  "PreparedCompiledGraph output index ", idx, " out of range [0, ", num_out, ")");
+      out_updates.push_back(at::neuron::PreparedSlotUpdate{
+          static_cast<size_t>(idx),
+          ExtractPreparedSlotBinding(out_ten_items[k], state_->device_id)});
+    }
+
+    SubmitUpdates(std::move(in_updates), std::move(out_updates));
+  }
+
+  void execute_indexed(py::handle changed_in_indices, py::handle all_inputs,
+                       py::handle changed_out_indices, py::handle all_outputs) const {
+    PyObject** in_idx_items = nullptr;
+    Py_ssize_t in_idx_n = 0;
+    py::object in_idx_owner;
+    ExtractSequenceItems(changed_in_indices, &in_idx_items, &in_idx_n, in_idx_owner);
+
+    PyObject** all_in_items = nullptr;
+    Py_ssize_t all_in_n = 0;
+    py::object all_in_owner;
+    if (in_idx_n > 0) {
+      ExtractSequenceItems(all_inputs, &all_in_items, &all_in_n, all_in_owner);
+    }
+
+    PyObject** out_idx_items = nullptr;
+    Py_ssize_t out_idx_n = 0;
+    py::object out_idx_owner;
+    ExtractSequenceItems(changed_out_indices, &out_idx_items, &out_idx_n, out_idx_owner);
+
+    PyObject** all_out_items = nullptr;
+    Py_ssize_t all_out_n = 0;
+    py::object all_out_owner;
+    if (out_idx_n > 0) {
+      ExtractSequenceItems(all_outputs, &all_out_items, &all_out_n, all_out_owner);
+    }
+
+    const size_t num_in = state_->input_names.size();
+    const size_t num_out = state_->output_names.size();
+
+    std::vector<at::neuron::PreparedSlotUpdate> in_updates;
+    in_updates.reserve(static_cast<size_t>(in_idx_n));
+    for (Py_ssize_t k = 0; k < in_idx_n; ++k) {
+      Py_ssize_t idx = PyLong_AsSsize_t(in_idx_items[k]);
+      if (idx == -1 && PyErr_Occurred()) throw py::error_already_set();
+      TORCH_CHECK(idx >= 0 && static_cast<size_t>(idx) < num_in && idx < all_in_n,
+                  "PreparedCompiledGraph input index ", idx, " out of range");
+      in_updates.push_back(at::neuron::PreparedSlotUpdate{
+          static_cast<size_t>(idx),
+          ExtractPreparedSlotBinding(all_in_items[idx], state_->device_id)});
+    }
+
+    std::vector<at::neuron::PreparedSlotUpdate> out_updates;
+    out_updates.reserve(static_cast<size_t>(out_idx_n));
+    for (Py_ssize_t k = 0; k < out_idx_n; ++k) {
+      Py_ssize_t idx = PyLong_AsSsize_t(out_idx_items[k]);
+      if (idx == -1 && PyErr_Occurred()) throw py::error_already_set();
+      TORCH_CHECK(idx >= 0 && static_cast<size_t>(idx) < num_out && idx < all_out_n,
+                  "PreparedCompiledGraph output index ", idx, " out of range");
+      out_updates.push_back(at::neuron::PreparedSlotUpdate{
+          static_cast<size_t>(idx),
+          ExtractPreparedSlotBinding(all_out_items[idx], state_->device_id)});
+    }
+
+    SubmitUpdates(std::move(in_updates), std::move(out_updates));
+  }
+
+  size_t num_inputs() const { return state_->input_names.size(); }
+  size_t num_outputs() const { return state_->output_names.size(); }
+
+ private:
+  void SubmitUpdates(std::vector<at::neuron::PreparedSlotUpdate>&& in_updates,
+                     std::vector<at::neuron::PreparedSlotUpdate>&& out_updates) const {
+    auto stream = at::neuron::getCurrentNeuronStream(state_->device_id);
+    auto kernel = std::make_unique<at::neuron::PreparedNeffKernelExecution>(
+        state_, std::move(in_updates), std::move(out_updates));
+    auto context = std::make_unique<at::neuron::OperationContext>(std::move(kernel), "");
+    at::neuron::SubmitOperationContext(stream, std::move(context));
+  }
+
+  std::shared_ptr<at::neuron::PreparedGraphState> state_;
+};
+
+// Fast C++ tensor-binding comparison for _StableBindings: compares PyObject* identity,
+// StorageImpl* identity, storage_nbytes, data_ptr, storage_offset, dtype, sizes, and strides
+// directly on TensorImpl without Python per-tensor overhead or RootGuardManager thrashing on
+// re-wrapped views of live storages.
+class FastBindingSlot {
+ public:
+  struct Entry {
+    PyObject* pyobj{nullptr};
+    const void* data_ptr{nullptr};
+    c10::StorageImpl* storage_impl{nullptr};
+    size_t storage_nbytes{0};
+    int64_t storage_offset{0};
+    c10::ScalarType dtype{c10::ScalarType::Undefined};
+    std::vector<int64_t> sizes;
+    std::vector<int64_t> strides;
+    bool initialized{false};
+    bool is_python_subclass{false};
+  };
+
+  explicit FastBindingSlot(size_t count) : entries_(count) {}
+  FastBindingSlot(const FastBindingSlot&) = default;
+
+  std::unique_ptr<FastBindingSlot> clone() const {
+    return std::make_unique<FastBindingSlot>(*this);
+  }
+
+  void remember(size_t index, py::handle obj) {
+    TORCH_CHECK(index < entries_.size(), "FastBindingSlot::remember index ", index,
+                " out of range [0, ", entries_.size(), ")");
+    PyObject* ptr = obj.ptr();
+    TORCH_CHECK(THPVariable_Check(ptr), "FastBindingSlot::remember expects a torch.Tensor");
+    const at::Tensor& t = THPVariable_Unpack(ptr);
+    const c10::TensorImpl* impl = t.unsafeGetTensorImpl();
+    const auto ks = impl->key_set();
+    const bool has_sym = impl->has_symbolic_sizes_strides();
+    const bool is_py_sub = impl->is_meta() ||
+                           ks.has(c10::DispatchKey::Python) ||
+                           ks.has(c10::DispatchKey::PythonTLSSnapshot) ||
+                           !impl->has_storage() ||
+                           has_sym;
+
+    Entry& e = entries_[index];
+    e.pyobj = ptr;
+    e.initialized = true;
+    e.is_python_subclass = is_py_sub;
+    e.dtype = impl->dtype().toScalarType();
+    if (!has_sym) {
+      e.sizes.assign(impl->sizes().begin(), impl->sizes().end());
+      e.strides.assign(impl->strides().begin(), impl->strides().end());
+      e.storage_offset = impl->storage_offset();
+    } else {
+      e.sizes.clear();
+      e.strides.clear();
+      e.storage_offset = 0;
+    }
+    if (!is_py_sub) {
+      const auto& storage = impl->storage();
+      e.storage_impl = storage.unsafeGetStorageImpl();
+      e.storage_nbytes = storage.nbytes();
+      e.data_ptr = storage.data() ? impl->data() : nullptr;
+    } else {
+      e.storage_impl = nullptr;
+      e.storage_nbytes = 0;
+      e.data_ptr = nullptr;
+    }
+  }
+
+  py::object diff(py::handle seq, bool require_tensors) {
+    PyObject** items = nullptr;
+    Py_ssize_t n_signed = 0;
+    py::object owner;
+    ExtractSequenceItems(seq, &items, &n_signed, owner);
+    const size_t n = static_cast<size_t>(n_signed);
+    TORCH_CHECK(n <= entries_.size(), "FastBindingSlot::diff sequence length ", n,
+                " exceeds slot count ", entries_.size());
+
+    std::vector<size_t> changed;
+    std::vector<size_t> rewrapped;
+    bool all_initialized = true;
+
+    auto eq_vec = [](c10::IntArrayRef a, const std::vector<int64_t>& b) noexcept -> bool {
+      const size_t len = a.size();
+      if (len != b.size()) return false;
+      for (size_t k = 0; k < len; ++k) {
+        if (a[k] != b[k]) return false;
+      }
+      return true;
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+      PyObject* obj = items[i];
+      Entry& e = entries_[i];
+
+      if (e.initialized && obj == e.pyobj && !e.is_python_subclass) {
+        const at::Tensor& t = THPVariable_Unpack(obj);
+        const c10::TensorImpl* impl = t.unsafeGetTensorImpl();
+        if (!impl->has_symbolic_sizes_strides() && impl->has_storage()) {
+          const auto& storage = impl->storage();
+          const void* cur_data = storage.data() ? impl->data() : nullptr;
+          if (storage.unsafeGetStorageImpl() == e.storage_impl &&
+              storage.nbytes() == e.storage_nbytes &&
+              cur_data == e.data_ptr &&
+              impl->storage_offset() == e.storage_offset &&
+              impl->dtype().toScalarType() == e.dtype &&
+              eq_vec(impl->sizes(), e.sizes) &&
+              eq_vec(impl->strides(), e.strides)) {
+            continue;
+          }
+        }
+        changed.push_back(i);
+        continue;
+      }
+
+      if (!THPVariable_Check(obj)) {
+        if (require_tensors) {
+          return py::none();
+        }
+        if (!e.initialized) {
+          all_initialized = false;
+        }
+        changed.push_back(i);
+        continue;
+      }
+
+      if (!e.initialized) {
+        all_initialized = false;
+        changed.push_back(i);
+        continue;
+      }
+
+      const at::Tensor& t = THPVariable_Unpack(obj);
+      const c10::TensorImpl* impl = t.unsafeGetTensorImpl();
+      const auto ks = impl->key_set();
+      const bool has_sym = impl->has_symbolic_sizes_strides();
+      const bool is_py_sub = impl->is_meta() ||
+                             ks.has(c10::DispatchKey::Python) ||
+                             ks.has(c10::DispatchKey::PythonTLSSnapshot) ||
+                             !impl->has_storage() ||
+                             has_sym;
+
+      if (obj == e.pyobj) {
+        if (!has_sym &&
+            impl->dtype().toScalarType() == e.dtype &&
+            eq_vec(impl->sizes(), e.sizes) &&
+            eq_vec(impl->strides(), e.strides)) {
+          continue;
+        }
+        changed.push_back(i);
+        continue;
+      }
+
+      if (!e.is_python_subclass && !is_py_sub) {
+        const auto& storage = impl->storage();
+        const void* cur_data = storage.data() ? impl->data() : nullptr;
+        if (storage.unsafeGetStorageImpl() == e.storage_impl &&
+            storage.nbytes() == e.storage_nbytes &&
+            cur_data == e.data_ptr &&
+            impl->storage_offset() == e.storage_offset &&
+            impl->dtype().toScalarType() == e.dtype &&
+            eq_vec(impl->sizes(), e.sizes) &&
+            eq_vec(impl->strides(), e.strides)) {
+          e.pyobj = nullptr;
+          rewrapped.push_back(i);
+          continue;
+        }
+      }
+
+      changed.push_back(i);
+    }
+
+    py::list py_changed(changed.size());
+    for (size_t k = 0; k < changed.size(); ++k) {
+      PyList_SET_ITEM(py_changed.ptr(), static_cast<Py_ssize_t>(k),
+                      PyLong_FromSize_t(changed[k]));
+    }
+    py::list py_rewrapped(rewrapped.size());
+    for (size_t k = 0; k < rewrapped.size(); ++k) {
+      PyList_SET_ITEM(py_rewrapped.ptr(), static_cast<Py_ssize_t>(k),
+                      PyLong_FromSize_t(rewrapped[k]));
+    }
+    return py::make_tuple(std::move(py_changed), std::move(py_rewrapped), all_initialized);
+  }
+
+ private:
+  std::vector<Entry> entries_;
+};
+
 // Forward declarations
 bool are_python_ops_registered();
 
@@ -2121,6 +2556,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("graph_name"), py::arg("cache_key"), py::arg("inputs"), py::arg("outputs"),
       py::arg("has_collectives"), py::arg("input_names") = std::vector<std::string>{},
       py::arg("output_names") = std::vector<std::string>{});
+
+  py::class_<torch_neuronx::PreparedCompiledGraph>(m, "PreparedCompiledGraph")
+      .def(py::init<const std::string&, const std::string&, py::handle, py::handle, bool,
+                    const std::vector<std::string>&, const std::vector<std::string>&>(),
+           py::arg("graph_name"), py::arg("cache_key"), py::arg("inputs"), py::arg("outputs"),
+           py::arg("has_collectives") = false,
+           py::arg("input_names") = std::vector<std::string>{},
+           py::arg("output_names") = std::vector<std::string>{})
+      .def("execute", &torch_neuronx::PreparedCompiledGraph::execute,
+           "Execute the prepared graph, updating only the specified changed input/output slots.",
+           py::arg("changed_in_indices") = py::tuple(),
+           py::arg("changed_in_tensors") = py::tuple(),
+           py::arg("changed_out_indices") = py::tuple(),
+           py::arg("changed_out_tensors") = py::tuple())
+      .def("execute_indexed", &torch_neuronx::PreparedCompiledGraph::execute_indexed,
+           "Execute the prepared graph, indexing changed slots directly out of full input/output "
+           "sequences without temporary Python list allocations.",
+           py::arg("changed_in_indices"), py::arg("all_inputs"),
+           py::arg("changed_out_indices"), py::arg("all_outputs"))
+      .def_property_readonly("num_inputs", &torch_neuronx::PreparedCompiledGraph::num_inputs)
+      .def_property_readonly("num_outputs", &torch_neuronx::PreparedCompiledGraph::num_outputs);
+
+  py::class_<torch_neuronx::FastBindingSlot>(m, "FastBindingSlot")
+      .def(py::init<size_t>(), py::arg("count"))
+      .def("remember", &torch_neuronx::FastBindingSlot::remember, py::arg("index"),
+           py::arg("tensor"))
+      .def("clone", &torch_neuronx::FastBindingSlot::clone)
+      .def("diff", &torch_neuronx::FastBindingSlot::diff, py::arg("user_values"),
+           py::arg("require_tensors") = false);
 
   // A program's words, written to `dst` in stream order with each entry's tensor's device address
   // filled in on the stream worker (AddressWordsWriteKernelExecution): the host never resolves an

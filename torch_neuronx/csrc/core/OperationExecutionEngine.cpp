@@ -232,6 +232,17 @@ OperationExecutionEngine::OperationExecutionEngine(CompilationCache* compilation
     }
   }
 
+  // Read bounded spin duration for short TensorOp ops (e.g. small H2D/D2H, status read).
+  if (const char* spin_env = std::getenv("TORCH_NEURONX_TENSOR_OP_SPIN_US")) {
+    try {
+      int64_t val = std::stoll(spin_env);
+      tensor_op_spin_us_ = val > 0 ? val : 0;
+    } catch (const std::exception&) {
+      TORCH_NEURONX_WARN("Invalid TORCH_NEURONX_TENSOR_OP_SPIN_US value: ", spin_env,
+                         ". Using default: ", tensor_op_spin_us_);
+    }
+  }
+
   // Start the runtime worker thread. The host worker pool is created lazily on
   // first kHost dispatch (EnsureHostWorkerPool), not here.
   try {
@@ -317,14 +328,21 @@ void OperationExecutionEngine::Shutdown() {
 }
 
 bool OperationExecutionEngine::CompileNextPending() {
+  if (!has_pending_compiles_.load(std::memory_order_acquire)) {
+    return false;
+  }
   OperationContext* operation = nullptr;
   {
     std::lock_guard<std::mutex> lock(runtime_mutex_);
     if (compilation_queue_.empty()) {
+      has_pending_compiles_.store(false, std::memory_order_release);
       return false;
     }
     operation = compilation_queue_.front();
     compilation_queue_.pop_front();
+    if (compilation_queue_.empty()) {
+      has_pending_compiles_.store(false, std::memory_order_release);
+    }
   }
   ProcessPrepareTask(operation);
   return true;
@@ -473,6 +491,24 @@ void OperationExecutionEngine::ProcessCompilationTask(OperationContext* operatio
   HandleCompilationComplete(operation);
 }
 
+bool OperationExecutionEngine::ShouldSpinForTensorOp(
+    const std::vector<c10::DeviceIndex>& devices) const {
+  if (tensor_op_spin_us_ <= 0) {
+    return false;
+  }
+  bool tensor_op = false;
+  for (auto device : devices) {
+    if (xu_inflight_counts_[device][NRTA_XU_COMPUTE] > 0 ||
+        xu_inflight_counts_[device][NRTA_XU_COLLECTIVES] > 0) {
+      return false;
+    }
+    if (xu_inflight_counts_[device][NRTA_XU_TENSOR_OP] > 0) {
+      tensor_op = true;
+    }
+  }
+  return tensor_op;
+}
+
 void OperationExecutionEngine::RuntimeWorker() {
   TORCH_NEURONX_DEBUG("Runtime worker thread started");
   auto devices = c10_neuron::get_visible_device_indices();
@@ -492,22 +528,22 @@ void OperationExecutionEngine::RuntimeWorker() {
       // Drain kHost completions right after CheckCompletions() so they flow
       // through the same FIFO pass as device completions — a device op blocked
       // on a kHost becomes schedulable next pass.
-      {
-        bool host_had_work;
-        {
-          std::lock_guard<std::mutex> lock(host_completed_mutex_);
-          host_had_work = !host_completed_queue_.empty();
-        }
-        if (host_had_work) {
-          DrainHostCompletions();
-          work_found = true;
-        }
+      if (has_host_completions_.load(std::memory_order_acquire)) {
+        DrainHostCompletions();
+        work_found = true;
       }
 
       for (auto device : devices) {
         ForEachStreamImpl(device, [&](StreamImpl* stream_impl) -> bool {
-          OperationContext* operation = stream_impl->GetNextOperationToSchedule();
-          if (operation != nullptr && DispatchAsyncExecutionTask(operation)) {
+          // Drain up to a bounded burst of consecutive ready ops per stream per pass
+          // (avoids redundant CheckCompletions passes on kAlloc/kEvent/kWrite bursts
+          // while preserving round-robin fairness across streams).
+          constexpr int kMaxBurstPerStream = 16;
+          for (int burst = 0; burst < kMaxBurstPerStream; ++burst) {
+            OperationContext* operation = stream_impl->GetNextOperationToSchedule();
+            if (operation == nullptr || !DispatchAsyncExecutionTask(operation)) {
+              break;
+            }
             work_found = true;
           }
           return false;
@@ -521,6 +557,53 @@ void OperationExecutionEngine::RuntimeWorker() {
 
     if (shutdown_requested_.load(std::memory_order_acquire)) {
       break;
+    }
+
+    // Bounded adaptive spin when only fast TensorOp work is in flight and no Compute
+    // or Collectives op is active: catches ~50us status D2H / small H2D copies without
+    // eventfd registration + OS sleep wakeup latency, while burning zero CPU during NEFFs.
+    if (HasPendingAsyncOperations() && ShouldSpinForTensorOp(devices)) {
+      const auto spin_deadline =
+          std::chrono::steady_clock::now() + std::chrono::microseconds(tensor_op_spin_us_);
+      bool woke_early = false;
+      while (!shutdown_requested_.load(std::memory_order_acquire)) {
+        const int before_pending = pending_async_ops_count_.load(std::memory_order_acquire);
+        CheckCompletions();
+        if (pending_async_ops_count_.load(std::memory_order_acquire) != before_pending ||
+            has_pending_compiles_.load(std::memory_order_acquire) ||
+            has_host_completions_.load(std::memory_order_acquire)) {
+          woke_early = true;
+          break;
+        }
+        bool any_schedulable = false;
+        for (auto device : devices) {
+          ForEachStreamImpl(device, [&](StreamImpl* stream_impl) -> bool {
+            if (stream_impl->GetNextOperationToSchedule() != nullptr) {
+              any_schedulable = true;
+              return true;
+            }
+            return false;
+          });
+          if (any_schedulable) break;
+        }
+        if (any_schedulable) {
+          woke_early = true;
+          break;
+        }
+        if (std::chrono::steady_clock::now() >= spin_deadline) {
+          break;
+        }
+        for (int p = 0; p < 64; ++p) {
+#if defined(__x86_64__) || defined(_M_X64)
+          __builtin_ia32_pause();
+#elif defined(__aarch64__)
+          asm volatile("yield" ::: "memory");
+#endif
+        }
+      }
+      if (woke_early) {
+        continue;
+      }
     }
 
     if (HasPendingAsyncOperations()) {
@@ -612,6 +695,7 @@ void OperationExecutionEngine::OnHostJobComplete(OperationContext* op,
     {
       std::lock_guard<std::mutex> lock(host_completed_mutex_);
       host_completed_queue_.emplace_back(op, eptr);
+      has_host_completions_.store(true, std::memory_order_release);
     }
     WriteEventfd();
   } catch (...) {
@@ -657,6 +741,7 @@ void OperationExecutionEngine::DrainHostCompletions() {
   {
     std::lock_guard<std::mutex> lock(host_completed_mutex_);
     drained.swap(host_completed_queue_);
+    has_host_completions_.store(false, std::memory_order_release);
   }
 
   for (auto& entry : drained) {
@@ -743,6 +828,7 @@ void OperationExecutionEngine::SubmitCompilationTask(OperationContext* operation
   {
     std::lock_guard<std::mutex> lock(runtime_mutex_);
     compilation_queue_.push_back(operation);
+    has_pending_compiles_.store(true, std::memory_order_release);
   }
   WriteEventfd();
 }
@@ -756,6 +842,7 @@ void OperationExecutionEngine::EmitToRuntimeQueue(
   if (was_empty) {
     stream->next_to_schedule_ = std::prev(stream->runtime_queue_.end());
   }
+  stream->has_ops_.store(true, std::memory_order_release);
 }
 
 void OperationExecutionEngine::MoveToRuntimeQueueInOrder(
@@ -785,12 +872,14 @@ void OperationExecutionEngine::TestInjectIntoRuntimeQueue(StreamImpl* stream,
   if (was_empty) {
     stream->next_to_schedule_ = std::prev(stream->runtime_queue_.end());
   }
+  stream->has_ops_.store(true, std::memory_order_release);
 }
 
 void OperationExecutionEngine::TestClearRuntimeQueue(StreamImpl* stream) {
   std::lock_guard<std::mutex> lock(stream->runtime_queue_mutex_);
   stream->runtime_queue_.clear();
   stream->next_to_schedule_ = stream->runtime_queue_.end();
+  stream->has_ops_.store(false, std::memory_order_release);
 }
 
 size_t OperationExecutionEngine::TestRuntimeQueueSize(const StreamImpl* stream) const {
@@ -1205,8 +1294,9 @@ bool OperationExecutionEngine::ScheduleOperation(OperationContext* op, StreamImp
   EXECUTION_RUNTIME_CHECK(stream->device_index >= 0 && stream->device_index < kMaxDevices,
                           "device_index out of bounds: ", stream->device_index);
   size_t xu_idx = GetXUIndex(kernel_type);
-  auto& xu_inflight = xu_inflight_counts_[stream->device_index][xu_idx];
-  if (static_cast<size_t>(xu_inflight) >= max_inflight_per_xu_) {
+  const int hw_queue = nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id);
+  auto& queue_inflight = xu_queue_inflight_counts_[stream->device_index][xu_idx][hw_queue];
+  if (static_cast<size_t>(queue_inflight) >= max_inflight_per_xu_) {
     return false;
   }
 
@@ -1214,6 +1304,7 @@ bool OperationExecutionEngine::ScheduleOperation(OperationContext* op, StreamImp
 
   if (result == ScheduleResult::kScheduled) {
     xu_inflight_counts_[stream->device_index][xu_idx]++;
+    queue_inflight++;
     pending_async_ops_count_.fetch_add(1);
     op->xu_type = static_cast<int32_t>(xu_idx);
     // Assign a profiler dispatch slot from the bitmask (max 8 slots per XU)
@@ -1414,7 +1505,12 @@ void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
         EXECUTION_RUNTIME_CHECK(IsDeviceKernelType(concat_kernel_type),
                                 "Concatenation operation is not a device kernel");
         size_t xu_idx = GetXUIndex(concat_kernel_type);
+        const int hw_queue =
+            nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id);
         xu_inflight_counts_[stream->device_index][xu_idx]--;
+        if (xu_queue_inflight_counts_[stream->device_index][xu_idx][hw_queue] > 0) {
+          xu_queue_inflight_counts_[stream->device_index][xu_idx][hw_queue]--;
+        }
         if (concat_op->dispatch_slot >= 0) {
           xu_slot_bitmask_[stream->device_index][xu_idx] &= ~(1u << concat_op->dispatch_slot);
         }
@@ -1439,7 +1535,12 @@ void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
       KernelTypeEnum kernel_type = op->GetKernelType();
 
       size_t xu_idx = GetXUIndex(kernel_type);
+      const int hw_queue =
+          nrt::GetHardwareQueue(static_cast<nrta_xu_t>(xu_idx), stream->stream_id);
       xu_inflight_counts_[stream->device_index][xu_idx]--;
+      if (xu_queue_inflight_counts_[stream->device_index][xu_idx][hw_queue] > 0) {
+        xu_queue_inflight_counts_[stream->device_index][xu_idx][hw_queue]--;
+      }
       if (op->dispatch_slot >= 0) {
         xu_slot_bitmask_[stream->device_index][xu_idx] &= ~(1u << op->dispatch_slot);
       }
@@ -1458,9 +1559,36 @@ void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
 void OperationExecutionEngine::CheckCompletions() noexcept {
   auto devices = c10_neuron::get_visible_device_indices();
   for (auto device : devices) {
+    const bool any_tensor_op = xu_inflight_counts_[device][NRTA_XU_TENSOR_OP] > 0;
+    const bool any_compute = xu_inflight_counts_[device][NRTA_XU_COMPUTE] > 0;
+    const bool any_collectives = xu_inflight_counts_[device][NRTA_XU_COLLECTIVES] > 0;
+    const bool any_device_xu = any_tensor_op || any_compute || any_collectives;
+    bool queried = false;
+    auto& dev_seqs = device_completed_seqs_[device];
+
     ForEachStreamImpl(device, [&](StreamImpl* stream_impl) -> bool {
       if (stream_impl->HasPendingAsyncOperations()) {
-        stream_impl->UpdateCompletionState();
+        if (any_device_xu && !queried) {
+          int vnc_id = c10_neuron::get_vnc_id(device);
+          auto query_xu = [&](nrta_xu_t xu_type) {
+            int num_queues = nrt::GetNumQueuesForXU(xu_type);
+            for (int q = 0; q < num_queues; ++q) {
+              nrt::SequenceId seq = 0;
+              if (nrt::GetLastCompletedRequest(vnc_id, xu_type, q, &seq) == NRT_SUCCESS) {
+                dev_seqs.Set(xu_type, q, seq);
+              }
+            }
+          };
+          if (any_tensor_op) query_xu(NRTA_XU_TENSOR_OP);
+          if (any_compute) query_xu(NRTA_XU_COMPUTE);
+          if (any_collectives) query_xu(NRTA_XU_COLLECTIVES);
+          queried = true;
+        }
+        if (queried) {
+          if (any_tensor_op) stream_impl->xu_completed_seqs_.tensor_op = dev_seqs.tensor_op;
+          if (any_compute) stream_impl->xu_completed_seqs_.compute = dev_seqs.compute;
+          if (any_collectives) stream_impl->xu_completed_seqs_.collectives = dev_seqs.collectives;
+        }
         ProcessCompletions(stream_impl, stream_impl->xu_completed_seqs_);
       }
       return false;

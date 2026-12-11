@@ -315,6 +315,190 @@ bool NeffDirectKernelExecution::Schedule(NRT_STATUS* nrt_status, nrt::SequenceId
   return true;
 }
 
+namespace {
+std::shared_ptr<nrt_tensor_t> MakePreparedSlicePtr(nrt_tensor_t* slice) {
+  return std::shared_ptr<nrt_tensor_t>(slice, [](nrt_tensor_t* p) {
+    if (p && !c10_neuron::NeuronCachingAllocator::IsShuttingDown()) {
+      nrt_tensor_free(&p);
+    }
+  });
+}
+}  // namespace
+
+PreparedGraphState::~PreparedGraphState() {
+  if (c10_neuron::NeuronCachingAllocator::IsShuttingDown()) {
+    (void)output_set.release();
+    (void)input_set.release();
+  } else {
+    output_set.reset();
+    input_set.reset();
+  }
+  for (auto& s : output_slots) {
+    s.slice.reset();
+  }
+  for (auto& s : input_slots) {
+    s.slice.reset();
+  }
+  output_slots.clear();
+  input_slots.clear();
+  initial_outputs.clear();
+  initial_inputs.clear();
+  model.reset();
+}
+
+PreparedNeffKernelExecution::PreparedNeffKernelExecution(
+    std::shared_ptr<PreparedGraphState> state, std::vector<PreparedSlotUpdate>&& input_updates,
+    std::vector<PreparedSlotUpdate>&& output_updates)
+    : NeuronKernelExecution(state->graph_name, state->device_id),
+      CompilableKernelExecution(
+          CompilationCacheKey(state->cache_key, state->additional_args, state->optimization_level,
+                              /*hlo_bytes_ptr=*/nullptr, CacheKeySource::TORCH_COMPILE),
+          state->additional_args, state->optimization_level, state->has_collectives),
+      state_(std::move(state)),
+      input_updates_(std::move(input_updates)),
+      output_updates_(std::move(output_updates)),
+      requires_compilation_(state_->has_collectives ||
+                            !state_->neff_ready.load(std::memory_order_acquire)) {}
+
+PreparedNeffKernelExecution::~PreparedNeffKernelExecution() noexcept {
+  // Always free retired slices before releasing the underlying storages.
+  retired_slices_.clear();
+  retired_storages_.clear();
+}
+
+bool PreparedNeffKernelExecution::ValidateImpl() const {
+  return state_ != nullptr && !state_->output_names.empty();
+}
+
+std::vector<uint8_t> PreparedNeffKernelExecution::CompileToNeff() const {
+  throw std::logic_error("PreparedNeffKernelExecution expects pre-compiled graphs.");
+}
+
+bool PreparedNeffKernelExecution::Schedule(NRT_STATUS* nrt_status, nrt::SequenceId* sequence_id,
+                                           c10::StreamId stream_id) const {
+  auto bind_slot = [&](PreparedSlotCache& slot, const PreparedSlotBinding& binding,
+                       const std::string& name, const nrt::TensorSetPtr& tset, bool retire_old) {
+    nrt_tensor_t* base = c10_neuron::NeuronCachingAllocator::findTensor(binding.data_ptr);
+    EXECUTION_RUNTIME_CHECK(base, "Tensor not bound: lazy alloc kAlloc may not have executed");
+    const size_t offset_bytes = binding.offset_bytes;
+    const size_t size_bytes = binding.size_bytes;
+
+    if (slot.bound_nrt_tensor != nullptr && slot.base_nrt_tensor == base &&
+        slot.offset_bytes == offset_bytes && slot.size_bytes == size_bytes) {
+      if (slot.storage.unsafeGetStorageImpl() != binding.storage.unsafeGetStorageImpl()) {
+        if (retire_old && slot.storage) {
+          retired_storages_.push_back(std::move(slot.storage));
+        }
+        slot.storage = binding.storage;
+      }
+      return;
+    }
+
+    if (retire_old) {
+      if (slot.slice) {
+        retired_slices_.push_back(std::move(slot.slice));
+      }
+      if (slot.storage) {
+        retired_storages_.push_back(std::move(slot.storage));
+      }
+    } else {
+      slot.slice.reset();
+    }
+
+    const size_t nrt_size = nrt_tensor_get_size(base);
+    nrt_tensor_t* bound = base;
+    if (offset_bytes > 0 || size_bytes != nrt_size) {
+      nrt_tensor_t* raw_slice = nullptr;
+      NRT_STATUS st =
+          nrt_tensor_allocate_slice(base, offset_bytes, size_bytes, nullptr, &raw_slice);
+      EXECUTION_RUNTIME_CHECK(st == NRT_SUCCESS && raw_slice,
+                              "Failed to create slice: offset=", offset_bytes,
+                              " size=", size_bytes, " nrt_size=", nrt_size);
+      slot.slice = MakePreparedSlicePtr(raw_slice);
+      bound = raw_slice;
+    }
+
+    NRT_STATUS add_st = nrt_add_tensor_to_tensor_set(tset.get(), name.c_str(), bound);
+    if (add_st != NRT_SUCCESS) {
+      throw torch_neuronx::ExecutionRuntimeException(
+          "Failed to add/update tensor in prepared tensor set", add_st);
+    }
+    slot.base_nrt_tensor = base;
+    slot.offset_bytes = offset_bytes;
+    slot.size_bytes = size_bytes;
+    slot.bound_nrt_tensor = bound;
+    slot.storage = binding.storage;
+  };
+
+  if (!state_->initialized) {
+    NRTHandler::ExecutionConfig config(GetDeviceId(), 1);
+    const CompilableKernelExecution& compilable_kernel =
+        static_cast<const CompilableKernelExecution&>(*this);
+    auto model = NRTHandler::GetOrLoadModel(compilable_kernel, config);
+
+    auto input_set = nrt::CreateTensorSet();
+    auto output_set = nrt::CreateTensorSet();
+    std::vector<PreparedSlotCache> input_slots(state_->input_names.size());
+    std::vector<PreparedSlotCache> output_slots(state_->output_names.size());
+
+    // Build effective initial bindings (initial + any updates on the first call).
+    std::vector<PreparedSlotBinding> init_in = state_->initial_inputs;
+    for (const auto& u : input_updates_) {
+      EXECUTION_RUNTIME_CHECK(u.index < init_in.size(), "PreparedCompiledGraph input index OOB");
+      init_in[u.index] = u.binding;
+    }
+    std::vector<PreparedSlotBinding> init_out = state_->initial_outputs;
+    for (const auto& u : output_updates_) {
+      EXECUTION_RUNTIME_CHECK(u.index < init_out.size(), "PreparedCompiledGraph output index OOB");
+      init_out[u.index] = u.binding;
+    }
+
+    for (size_t i = 0; i < init_in.size(); ++i) {
+      bind_slot(input_slots[i], init_in[i], state_->input_names[i], input_set,
+                /*retire_old=*/false);
+    }
+    for (size_t i = 0; i < init_out.size(); ++i) {
+      bind_slot(output_slots[i], init_out[i], state_->output_names[i], output_set,
+                /*retire_old=*/false);
+    }
+
+    state_->model = std::move(model);
+    state_->input_set = std::move(input_set);
+    state_->output_set = std::move(output_set);
+    state_->input_slots = std::move(input_slots);
+    state_->output_slots = std::move(output_slots);
+    state_->initial_inputs.clear();
+    state_->initial_outputs.clear();
+    state_->initialized = true;
+    state_->neff_ready.store(true, std::memory_order_release);
+  } else {
+    for (const auto& u : input_updates_) {
+      EXECUTION_RUNTIME_CHECK(u.index < state_->input_slots.size(),
+                              "PreparedCompiledGraph input index OOB");
+      bind_slot(state_->input_slots[u.index], u.binding, state_->input_names[u.index],
+                state_->input_set, /*retire_old=*/true);
+    }
+    for (const auto& u : output_updates_) {
+      EXECUTION_RUNTIME_CHECK(u.index < state_->output_slots.size(),
+                              "PreparedCompiledGraph output index OOB");
+      bind_slot(state_->output_slots[u.index], u.binding, state_->output_names[u.index],
+                state_->output_set, /*retire_old=*/true);
+    }
+  }
+
+  input_updates_.clear();
+  output_updates_.clear();
+
+  const int queue = nrt::GetHardwareQueue(NRTA_XU_COMPUTE, stream_id);
+  NRT_STATUS status = nrt::DispatchExecution(state_->model.get(), state_->input_set.get(),
+                                             state_->output_set.get(), queue, nrt_status,
+                                             sequence_id);
+  if (status != NRT_SUCCESS) {
+    throw torch_neuronx::ExecutionRuntimeException("NRT prepared model scheduling failed", status);
+  }
+  return true;
+}
+
 // CollectiveDirectKernelExecution implementation
 
 CollectiveDirectKernelExecution::CollectiveDirectKernelExecution(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -139,6 +140,7 @@ class OperationExecutionEngine {
   bool concatenation_enabled_{false};
 
   std::deque<OperationContext*> compilation_queue_;
+  std::atomic<bool> has_pending_compiles_{false};
   mutable std::mutex runtime_mutex_;
 
   int completion_efd_{-1};
@@ -147,6 +149,7 @@ class OperationExecutionEngine {
   std::mutex host_worker_pool_init_mutex_;
   mutable std::mutex host_completed_mutex_;
   std::deque<std::pair<OperationContext*, std::exception_ptr>> host_completed_queue_;
+  std::atomic<bool> has_host_completions_{false};
 
   // Shutdown coordination
   std::atomic<bool> shutdown_requested_{false};
@@ -170,6 +173,7 @@ class OperationExecutionEngine {
 
   // Async execution helpers
   bool HasPendingAsyncOperations() const { return pending_async_ops_count_.load() > 0; }
+  bool ShouldSpinForTensorOp(const std::vector<c10::DeviceIndex>& devices) const;
 
   // Check and process completions for all devices
   void CheckCompletions() noexcept;
@@ -261,12 +265,24 @@ class OperationExecutionEngine {
   // Per-device per-XU count of inflight operations.
   int xu_inflight_counts_[kMaxDevices][NRTA_XU_TYPE_NUM]{};
 
+  // Per-device per-XU per-HW-queue count of inflight operations so pool-stream
+  // TensorOp traffic (queue 1) cannot throttle default-stream TensorOp ops (queue 0).
+  static constexpr int kMaxHwQueuesPerXU =
+      std::max({nrt::kTensorOpQueues, nrt::kComputeQueues, nrt::kCollectivesQueues});
+  int xu_queue_inflight_counts_[kMaxDevices][NRTA_XU_TYPE_NUM][kMaxHwQueuesPerXU]{};
+
   // Per-device per-XU slot bitmask for profiler dispatch slot assignment.
   // Each bit represents an inflight slot (0 = free, 1 = occupied).
   uint8_t xu_slot_bitmask_[kMaxDevices][NRTA_XU_TYPE_NUM]{};
 
   // Configurable max inflight per XU
   size_t max_inflight_per_xu_{kDefaultMaxInflightPerXU};
+
+  // Per-device cached completion sequences (queried once per device per CheckCompletions pass)
+  std::array<XUCompletionState, kMaxDevices> device_completed_seqs_{};
+
+  // Bounded adaptive spin duration (us) when only TensorOp is in flight (0 disables).
+  int64_t tensor_op_spin_us_{200};
 };
 
 }  // namespace at::neuron

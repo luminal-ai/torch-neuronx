@@ -190,6 +190,9 @@ void StreamImpl::RemoveActiveOperation(const OperationContext* operation) {
     }
     to_destroy = std::move(*it);
     runtime_queue_.erase(it);
+    if (runtime_queue_.empty()) {
+      has_ops_.store(false, std::memory_order_release);
+    }
     // The removal may have drained the last running op; release any parked
     // kAllocs so the scheduler can retry them.
     ReleaseDeferredAllocGates();
@@ -451,6 +454,9 @@ bool StreamImpl::IsScheduleGatedByPriorOp(OperationContext* op, KernelTypeEnum k
 }
 
 OperationContext* StreamImpl::GetNextOperationToSchedule() {
+  if (!has_ops_.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
   std::lock_guard<std::mutex> lock(runtime_queue_mutex_);
 
   if (next_to_schedule_ == runtime_queue_.end()) {
@@ -608,6 +614,9 @@ bool StreamImpl::FrontOpInFlightWithLockHeld() const {
 }
 
 bool StreamImpl::HasPendingAsyncOperations() const {
+  if (!has_ops_.load(std::memory_order_acquire)) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(runtime_queue_mutex_));
   return FrontOpInFlightWithLockHeld();
 }

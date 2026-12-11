@@ -97,7 +97,7 @@ void EnsureDeviceStreamState(c10::DeviceIndex device) {
 
 void InitializeStreamPools() {
   if (config::IsHostCCEnabled()) {
-    EnableHostCC(kStreamPoolSize);
+    EnableHostCC(nrt::kCollectivesQueues);
   }
   auto devices = c10_neuron::get_visible_device_indices();
   for (auto device : devices) {

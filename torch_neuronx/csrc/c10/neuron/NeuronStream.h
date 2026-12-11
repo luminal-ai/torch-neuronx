@@ -164,10 +164,10 @@ void SubmitOperationContext(const NeuronStream& stream,
                             std::unique_ptr<OperationContext> operation_context);
 
 /// Stream pool configuration
-constexpr int kStreamPoolSize = 1;
-// Non-default streams must match the number of hardware queues for collectives.
-static_assert(kStreamPoolSize == nrt::kCollectivesQueues,
-              "Stream pool size must match COLLECTIVES HW queue count");
+constexpr int kStreamPoolSize = 8;
+// Pool index is encoded in kPoolIndexBits (3 bits, values 0..7) in NeuronStream.cpp.
+static_assert(kStreamPoolSize >= 1 && kStreamPoolSize <= 8,
+              "Stream pool size must fit in 3-bit pool index encoding");
 constexpr int kMaxDevices = 128;
 
 /// Initialize all stream pools (called by NeuronResourceManager)

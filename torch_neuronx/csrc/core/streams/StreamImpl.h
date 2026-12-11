@@ -262,6 +262,9 @@ struct StreamImpl : public std::enable_shared_from_this<StreamImpl> {
   // Committed FIFO scheduled by the engine.
   std::list<std::shared_ptr<OperationContext>> runtime_queue_;
   mutable std::mutex runtime_queue_mutex_;
+  // Lock-free hint: false when runtime_queue_ is definitely empty. Updated under
+  // runtime_queue_mutex_ on every push/erase/clear so empty streams skip locking.
+  std::atomic<bool> has_ops_{false};
   // Iterator into runtime_queue_; equals end() while empty.
   std::list<std::shared_ptr<OperationContext>>::iterator next_to_schedule_;
 };
