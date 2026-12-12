@@ -1558,37 +1558,44 @@ void OperationExecutionEngine::ProcessCompletions(StreamImpl* stream,
 
 void OperationExecutionEngine::CheckCompletions() noexcept {
   auto devices = c10_neuron::get_visible_device_indices();
+  auto sync_monotone = [](auto& dst, const auto& src) {
+    for (size_t q = 0; q < dst.size(); ++q) {
+      if (NRTA_SEQ_GET_SEQ_NUM(src[q]) > NRTA_SEQ_GET_SEQ_NUM(dst[q])) {
+        dst[q] = src[q];
+      }
+    }
+  };
   for (auto device : devices) {
     const bool any_tensor_op = xu_inflight_counts_[device][NRTA_XU_TENSOR_OP] > 0;
     const bool any_compute = xu_inflight_counts_[device][NRTA_XU_COMPUTE] > 0;
     const bool any_collectives = xu_inflight_counts_[device][NRTA_XU_COLLECTIVES] > 0;
-    const bool any_device_xu = any_tensor_op || any_compute || any_collectives;
-    bool queried = false;
     auto& dev_seqs = device_completed_seqs_[device];
 
+    if (any_tensor_op || any_compute || any_collectives) {
+      int vnc_id = c10_neuron::get_vnc_id(device);
+      auto query_xu = [&](nrta_xu_t xu_type) {
+        int num_queues = nrt::GetNumQueuesForXU(xu_type);
+        for (int q = 0; q < num_queues; ++q) {
+          nrt::SequenceId seq = 0;
+          if (nrt::GetLastCompletedRequest(vnc_id, xu_type, q, &seq) == NRT_SUCCESS) {
+            dev_seqs.Set(xu_type, q, seq);
+          }
+        }
+      };
+      if (any_tensor_op) query_xu(NRTA_XU_TENSOR_OP);
+      if (any_compute) query_xu(NRTA_XU_COMPUTE);
+      if (any_collectives) query_xu(NRTA_XU_COLLECTIVES);
+    }
+
     ForEachStreamImpl(device, [&](StreamImpl* stream_impl) -> bool {
+      // Always propagate latest device-wide completion seqs monotonically to every
+      // stream (even idle ones or after an XU's inflight count drops to 0) so a
+      // cross-stream compute fence set via GetComputeQueueFence() never reads a
+      // stale xu_completed_seqs_.compute on a consumer stream.
+      sync_monotone(stream_impl->xu_completed_seqs_.tensor_op, dev_seqs.tensor_op);
+      sync_monotone(stream_impl->xu_completed_seqs_.compute, dev_seqs.compute);
+      sync_monotone(stream_impl->xu_completed_seqs_.collectives, dev_seqs.collectives);
       if (stream_impl->HasPendingAsyncOperations()) {
-        if (any_device_xu && !queried) {
-          int vnc_id = c10_neuron::get_vnc_id(device);
-          auto query_xu = [&](nrta_xu_t xu_type) {
-            int num_queues = nrt::GetNumQueuesForXU(xu_type);
-            for (int q = 0; q < num_queues; ++q) {
-              nrt::SequenceId seq = 0;
-              if (nrt::GetLastCompletedRequest(vnc_id, xu_type, q, &seq) == NRT_SUCCESS) {
-                dev_seqs.Set(xu_type, q, seq);
-              }
-            }
-          };
-          if (any_tensor_op) query_xu(NRTA_XU_TENSOR_OP);
-          if (any_compute) query_xu(NRTA_XU_COMPUTE);
-          if (any_collectives) query_xu(NRTA_XU_COLLECTIVES);
-          queried = true;
-        }
-        if (queried) {
-          if (any_tensor_op) stream_impl->xu_completed_seqs_.tensor_op = dev_seqs.tensor_op;
-          if (any_compute) stream_impl->xu_completed_seqs_.compute = dev_seqs.compute;
-          if (any_collectives) stream_impl->xu_completed_seqs_.collectives = dev_seqs.collectives;
-        }
         ProcessCompletions(stream_impl, stream_impl->xu_completed_seqs_);
       }
       return false;
