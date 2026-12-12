@@ -282,7 +282,7 @@ class OperationExecutionEngine {
   std::array<XUCompletionState, kMaxDevices> device_completed_seqs_{};
 
   // Bounded adaptive spin duration (us) when only TensorOp is in flight (0 disables).
-  int64_t tensor_op_spin_us_{200};
+  int64_t tensor_op_spin_us_{2000};
 };
 
 }  // namespace at::neuron

@@ -560,11 +560,16 @@ void OperationExecutionEngine::RuntimeWorker() {
     }
 
     // Bounded adaptive spin when only fast TensorOp work is in flight and no Compute
-    // or Collectives op is active: catches ~50us status D2H / small H2D copies without
-    // eventfd registration + OS sleep wakeup latency, while burning zero CPU during NEFFs.
+    // or Collectives op is active: catches small H2D/D2H, status reads, and contended
+    // 200-1000us inter-step copies without eventfd registration + OS sleep wakeup latency,
+    // while burning zero CPU during NEFFs. Two-tier backoff: tight pause/yield for the
+    // first 200us, then std::this_thread::yield() up to tensor_op_spin_us_.
     if (HasPendingAsyncOperations() && ShouldSpinForTensorOp(devices)) {
+      const auto spin_start = std::chrono::steady_clock::now();
+      const auto fast_spin_deadline =
+          spin_start + std::chrono::microseconds(std::min<int64_t>(tensor_op_spin_us_, 200));
       const auto spin_deadline =
-          std::chrono::steady_clock::now() + std::chrono::microseconds(tensor_op_spin_us_);
+          spin_start + std::chrono::microseconds(tensor_op_spin_us_);
       bool woke_early = false;
       while (!shutdown_requested_.load(std::memory_order_acquire)) {
         const int before_pending = pending_async_ops_count_.load(std::memory_order_acquire);
@@ -590,15 +595,20 @@ void OperationExecutionEngine::RuntimeWorker() {
           woke_early = true;
           break;
         }
-        if (std::chrono::steady_clock::now() >= spin_deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= spin_deadline) {
           break;
         }
-        for (int p = 0; p < 64; ++p) {
+        if (now < fast_spin_deadline) {
+          for (int p = 0; p < 64; ++p) {
 #if defined(__x86_64__) || defined(_M_X64)
-          __builtin_ia32_pause();
+            __builtin_ia32_pause();
 #elif defined(__aarch64__)
-          asm volatile("yield" ::: "memory");
+            asm volatile("yield" ::: "memory");
 #endif
+          }
+        } else {
+          std::this_thread::yield();
         }
       }
       if (woke_early) {
